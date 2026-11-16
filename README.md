@@ -110,6 +110,7 @@ Password and file inputs are never in the list; reach them by selector.
 | `BROWSER_CHANNEL` | `chrome` (default), `msedge`, or `chromium` for Playwright's bundled build |
 | `BROWSER_PATH` | Launch this Chromium executable instead: Brave, Arc, Chrome for Testing, a custom build |
 | `POINTCLICK_CDP` | Where your own browser listens (default `http://localhost:9222`). Set, it is the first choice whenever it is up ([below](#your-own-browser)) |
+| `POINTCLICK_IDLE` | Minutes without a call before the browser closes (default `10`, `0` never). Playwright turns background throttling off, so a forgotten page would keep its videos and animations running for as long as the client lives. The next call reopens it on the same page, cookies, storage and device kept. In your own browser only pointclick's tabs close |
 | `POINTCLICK_STATE` | A file (e.g. `~/.pointclick/state.json`) that keeps cookies, localStorage and IndexedDB across restarts: log in once with `show`, stay logged in. Saved after every call, mode 600. Not sessionStorage. It holds your logins: never commit or share it; delete it to log out everywhere |
 
 ### Store screenshots

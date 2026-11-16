@@ -72,7 +72,19 @@ S = {
     "tabs": set(),
     # "own" or "yours"; None until the first call decides.
     "mode": None,
+    # Event-loop time the last tool call ended; what the idle close is measured from.
+    "used": 0.0,
+    # Where an idle close left off (page and storage), for the next call to reopen.
+    "resume": None,
+    "watch": None,
 }
+
+# The browser closes after POINTCLICK_IDLE minutes (default 10, 0: never) without a tool call; in the person's
+# browser only pointclick's tabs do. Playwright turns background throttling off, so a page left open keeps its
+# videos and animations running at full speed for as long as the client keeps this process: hours of CPU for a
+# session nobody is using. The next call reopens it on the same page with the same cookies and storage. A window
+# show() opened stays.
+IDLE = float(os.environ.get("POINTCLICK_IDLE") or 10) * 60
 
 
 # Opt-in: POINTCLICK_STATE=<file> keeps cookies, localStorage and IndexedDB across restarts. Loaded when the
@@ -104,6 +116,7 @@ def _one_at_a_time(tool):
     @functools.wraps(tool)
     async def run(*args, **kwargs):
         async with _lock:
+            S["notes"] = []
             try:
                 return await tool(*args, **kwargs)
             except ToolError:
@@ -113,6 +126,7 @@ def _one_at_a_time(tool):
                 raise ToolError(f"{type(e).__name__}: {e}") from e
             finally:
                 await _save_state()
+                S["used"] = asyncio.get_running_loop().time()
 
     # Python 3.13 strips docstring indentation and 3.12 doesn't; clients would pay for the spaces.
     run.__doc__ = inspect.cleandoc(tool.__doc__)
@@ -292,6 +306,7 @@ async def _use(browser):
     mode = await _choose(browser)
     if S["mode"] and mode != S["mode"]:
         await _detach()
+        S["resume"] = None
     S["mode"] = mode
 
 
@@ -365,7 +380,11 @@ async def _page():
         if not S["mode"]:
             S["mode"] = await _choose("")
         S["browser"] = await _launch(S["pw"])
-        await _new_context()
+        resume, S["resume"] = S["resume"], None
+        await _new_context(resume and resume["state"])
+        _watch()
+        if resume:
+            await _reopen(resume)
     open_pages = [p for p in S["ctx"].pages if p in S["mine"] and not p.is_closed()]
     if open_pages:
         S["page"] = open_pages[-1]
@@ -373,6 +392,63 @@ async def _page():
     page = await S["ctx"].new_page()
     _track(page)
     return page
+
+
+def _watch():
+    if IDLE and not S["watch"]:
+        S["used"] = asyncio.get_running_loop().time()
+        S["watch"] = asyncio.ensure_future(_idle())
+
+
+async def _idle():
+    """Put the browser away once IDLE seconds pass without a tool call."""
+    loop = asyncio.get_running_loop()
+    try:
+        while S["browser"]:
+            if not (S["headless"] or S["mode"] == "yours"):
+                await asyncio.sleep(IDLE)  # a window show() opened stays: a person may be logging in there
+                continue
+            wait = S["used"] + IDLE - loop.time()
+            if wait > 0 or _lock.locked():
+                await asyncio.sleep(max(wait, 0.1))
+                continue
+            async with _lock:
+                if S["browser"] and S["used"] + IDLE <= loop.time():
+                    await _put_away()
+    finally:
+        if S["watch"] is asyncio.current_task():
+            S["watch"] = None
+
+
+async def _put_away():
+    page = S["page"] if S["page"] and not S["page"].is_closed() else None
+    resume = {"url": page.url if page else "", "session": None, "state": None}
+    try:
+        # bounded, like _save_state: an open dialog can stall both
+        resume["session"] = await asyncio.wait_for(_session_storage(), 5)
+        if S["mode"] != "yours" and S["browser"].is_connected():
+            resume["state"] = await asyncio.wait_for(S["ctx"].storage_state(indexed_db=True), 5)
+    except (PWError, asyncio.TimeoutError):
+        pass
+    device = S["device"]
+    await _detach()
+    S["resume"] = resume
+    if S["mode"] != "yours":
+        S["device"] = device
+
+
+async def _reopen(resume):
+    S["notes"].append(
+        f"The browser was closed after {IDLE / 60:g} idle minutes and reopened on the same page. Cookies and "
+        "storage are kept; unsaved form input and scroll position are not."
+    )
+    try:
+        await _restore_session_storage(resume["session"])
+        if resume["url"].startswith("http"):
+            page = await _page()
+            await page.goto(resume["url"], wait_until="domcontentloaded", timeout=30000)
+    except PWError:
+        pass  # the site may be gone since; the next call works on a blank page
 
 
 def _device(spec, current):
@@ -616,7 +692,6 @@ async def _element(entry):
 
 async def _run(coro):
     page = await _page()
-    S["notes"] = []
     before = await _fingerprint(page)
     try:
         await coro
@@ -642,7 +717,6 @@ async def navigate(url: str, device: str = "", browser: str = "") -> str:
     """Open url and return the indexed element table.
     device: "WxH@scale mobile dark", e.g. "440x956@3 mobile" (touch); "dark"/"light" alone keeps the size.
       Keeps cookies, storage; closes tabs. browser: "own"|"yours"."""
-    S["notes"] = []
     await _use(browser)
     if device:
         await _set_device(_device(device, S["device"]))
@@ -796,6 +870,8 @@ async def show(visible: bool = True) -> str:
     """Show the window so a person can log in; visible=false hides it. Keeps the session."""
     if S["mode"] == "yours":
         return "Note: this is the person's own browser; its window is already theirs.\n\n" + await _observe()
+    if S["resume"]:
+        await _page()  # back where the idle close left off, so the window opens there
     if S["browser"] and S["browser"].is_connected() and S["headless"] == (not visible):
         return await _observe()
     url = S["page"].url if S["page"] and not S["page"].is_closed() else ""
@@ -809,6 +885,7 @@ async def show(visible: bool = True) -> str:
         S["pw"] = await async_playwright().start()
     S["browser"] = await _launch(S["pw"])
     await _new_context(state)
+    _watch()
     await _restore_session_storage(session)
     page = await _page()
     if url.startswith("http"):
@@ -822,6 +899,8 @@ async def show(visible: bool = True) -> str:
 async def close() -> str:
     """Close the browser; the next call starts a new session."""
     await _save_state()  # no lock: close must never wait on a running call (the save is bounded)
+    if S["watch"]:
+        S["watch"].cancel()
     if S["browser"] and S["browser"].is_connected():
         if S["mode"] == "yours":
             # Disconnecting leaves the browser running; the tabs pointclick opened go with it.
@@ -850,6 +929,8 @@ async def close() -> str:
         headless=os.environ.get("HEADED") != "1",
         mine=set(),
         mode=None,
+        resume=None,
+        watch=None,
     )
     return "closed"
 

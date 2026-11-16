@@ -381,6 +381,44 @@ async def test_show_relaunch_keeps_storage_device_and_page(browser, origins):
     assert got == '["a=1", "v", "x", 390, true]'
 
 
+async def test_idle_browser_closes_and_reopens_where_it_was(browser, origins, monkeypatch):
+    monkeypatch.setattr(browser, "IDLE", 0.5)
+    await browser.navigate(f"{origins[0]}/phone.html", device="390x844@2 mobile dark")
+    await browser.evaluate("() => { document.cookie = 'a=1'; localStorage.k = 'v'; sessionStorage.s = 'x'; }")
+    await asyncio.sleep(1.5)
+    assert browser.S["browser"] is None
+    got = await browser.evaluate(
+        "() => [location.pathname, document.cookie, localStorage.k, sessionStorage.s, innerWidth,"
+        " matchMedia('(prefers-color-scheme: dark)').matches]"
+    )
+    assert got == '["/phone.html", "a=1", "v", "x", 390, true]'
+
+
+async def test_idle_close_waits_for_a_running_call(browser, origins, monkeypatch):
+    monkeypatch.setattr(browser, "IDLE", 0.3)
+    await browser.navigate(f"{origins[0]}/basic.html")
+    b = browser.S["browser"]
+    assert await browser.evaluate("() => new Promise(r => setTimeout(() => r(1), 1000))") == "1"
+    assert browser.S["browser"] is b
+
+
+async def test_idle_leaves_a_showing_window_open(browser, origins, monkeypatch):
+    monkeypatch.setattr(browser, "IDLE", 0.5)
+    await browser.navigate(f"{origins[0]}/basic.html")
+    browser.S["headless"] = False  # pretend show() opened the window for a person to log in
+    b = browser.S["browser"]
+    await asyncio.sleep(1.5)
+    assert browser.S["browser"] is b
+
+
+async def test_idle_reopen_is_noted_on_the_next_action(browser, origins, monkeypatch):
+    monkeypatch.setattr(browser, "IDLE", 0.5)
+    await browser.navigate(f"{origins[0]}/basic.html")
+    await asyncio.sleep(1.5)
+    t = await browser.act("WAIT")
+    assert "closed after" in t and "button 'Click me'" in t
+
+
 async def test_closed_window_starts_a_fresh_browser(browser, origins):
     await browser.navigate(f"{origins[0]}/basic.html")
     await browser.S["browser"].close()
