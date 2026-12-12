@@ -7,8 +7,13 @@ import inspect
 import json
 import os
 import re
+import shutil
 import signal
 import struct
+import subprocess
+import tempfile
+import threading
+import time
 import urllib.request
 from importlib.metadata import version
 from pathlib import Path
@@ -935,7 +940,46 @@ async def close() -> str:
     return "closed"
 
 
+# On macOS, Chrome copies itself (~750 MB) into $TMPDIR/../X/<bundle id>.code_sign_clone/ at every launch and
+# deletes the copy only on a clean quit. Each killed debug Chrome leaves one behind; 100+ of them filled a disk.
+CLONES_DIR = Path(tempfile.gettempdir()).resolve().parent / "X"  # resolved: lsof reports /private/var/...
+CLONE_MIN_AGE = 600  # a Chrome launching right now may not have opened its copy yet
+
+
+def _open_paths():
+    """Every file path any of this user's processes has open, or None when lsof can't say."""
+    try:
+        out = subprocess.run(["lsof", "-Fn", "-u", str(os.getuid())], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not out.stdout:
+        return None
+    return {line[1:] for line in out.stdout.splitlines() if line.startswith("n/")}
+
+
+def _sweep_clones(root=CLONES_DIR, open_paths=_open_paths):
+    """Delete Chrome's leftover self-copies that no running process uses. Returns the ones removed."""
+    clones = [c for c in root.glob("*.code_sign_clone/code_sign_clone.*") if c.is_dir()]
+    now = time.time()
+    clones = [c for c in clones if now - c.stat().st_mtime > CLONE_MIN_AGE]
+    if not clones:
+        return []
+    in_use = open_paths()
+    if in_use is None:
+        return []  # can't tell which copy a running Chrome needs: delete nothing
+    removed = []
+    for c in clones:
+        prefix = f"{c}/"
+        if any(p.startswith(prefix) for p in in_use):
+            continue
+        shutil.rmtree(c, ignore_errors=True)
+        removed.append(c)
+    return removed
+
+
 def main():
+    if CLONES_DIR.is_dir():
+        threading.Thread(target=_sweep_clones, daemon=True).start()
     atexit.register(_close_tabs_now)
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _on_signal)
