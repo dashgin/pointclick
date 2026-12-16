@@ -143,6 +143,7 @@ Two browsers, picked per call with `navigate(browser=...)`; the choice holds unt
   The tab also closes when the session ends without `close()` (the client goes away, SIGTERM,
   SIGHUP), and after a kill, the next pointclick to attach closes it (ids kept in `~/.pointclick/tabs`,
   or `POINTCLICK_TABS`).
+  Downloads stay Chrome's own, yours and the agent's: real names, in your Downloads folder.
 
 The server's instructions tell the agent this, so it picks `"yours"` only when a page needs you.
 Nothing has to be configured per project. Start your Chrome when you want it:

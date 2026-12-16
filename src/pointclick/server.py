@@ -188,6 +188,15 @@ async def _remember(page):
         return
     S["tabs"].add(tid)
     _write_tabs()
+    await _apply_scheme(page)  # popups come through here only
+
+
+async def _apply_scheme(page):
+    # A tab in the person's browser starts in their light or dark mode, not the one ``device`` says.
+    try:
+        await page.emulate_media(color_scheme=S["device"]["color_scheme"])
+    except PWError:
+        pass
 
 
 def _tabs_file(pid=None):
@@ -338,7 +347,9 @@ async def _launch(pw):
     if S["mode"] == "yours":
         await asyncio.to_thread(_sweep)
         try:
-            return await pw.chromium.connect_over_cdp(_cdp_address())
+            # no_defaults: otherwise Playwright takes over every download in the person's browser, theirs included. The
+            # files go to a temp folder under a GUID, and it deletes that folder on disconnect.
+            return await pw.chromium.connect_over_cdp(_cdp_address(), no_defaults=True)
         except PWError as e:
             raise ToolError(
                 f"The person's browser is not reachable at {_cdp_address()} ({str(e).splitlines()[0]}). Start it: "
@@ -395,6 +406,8 @@ async def _page():
         S["page"] = open_pages[-1]
         return S["page"]
     page = await S["ctx"].new_page()
+    if S["mode"] == "yours":
+        await _apply_scheme(page)
     _track(page)
     return page
 

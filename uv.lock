@@ -455,7 +455,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "mcp", specifier = ">=2" },
-    { name = "playwright", specifier = ">=1.50" },
+    { name = "playwright", specifier = ">=1.60" },
 ]
 
 [package.metadata.requires-dev]

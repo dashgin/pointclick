@@ -15,7 +15,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Testing",
 ]
-dependencies = ["mcp>=2", "playwright>=1.50"]
+dependencies = ["mcp>=2", "playwright>=1.60"]
 
 [project.urls]
 Homepage = "https://github.com/dashgin/pointclick"

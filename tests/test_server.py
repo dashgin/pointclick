@@ -673,6 +673,42 @@ async def _until(check, limit=5.0):
     return check()
 
 
+async def test_cdp_leaves_the_persons_downloads_alone(browser, origins, untouched):
+    def content(name):
+        f = untouched.downloads / name
+        return f.read_bytes() if f.exists() else None
+
+    untouched.open(f"{origins[0]}/download/never.pdf")
+    assert await _until(lambda: content("never.pdf") == b"%PDF-1.4"), "sanity: this Chrome downloads here"
+    await browser.navigate(f"{origins[0]}/basic.html", browser="yours")
+    untouched.open(f"{origins[0]}/download/connected.pdf")
+    assert await _until(lambda: content("connected.pdf") == b"%PDF-1.4"), "while pointclick is connected"
+    untouched.open(f"{origins[0]}/download/across.pdf?ms=2000")
+    await asyncio.sleep(0.5)
+    assert content("across.pdf") is None, "still running when pointclick disconnects"
+    await browser.close()
+    assert await _until(lambda: content("across.pdf") == b"%PDF-1.4"), "started connected, finished after"
+    untouched.open(f"{origins[0]}/download/after.pdf")
+    assert await _until(lambda: content("after.pdf") == b"%PDF-1.4"), "after the disconnect"
+    names = {f.name for f in untouched.downloads.iterdir()}
+    assert names == {"never.pdf", "connected.pdf", "across.pdf", "after.pdf"}, "kept, and nothing else"
+
+
+async def test_cdp_tabs_use_the_scheme_asked_for_not_the_persons(browser, origins, untouched):
+    dark = "() => matchMedia('(prefers-color-scheme: dark)').matches"
+    await browser.navigate(f"{origins[0]}/basic.html", browser="yours")  # this Chrome is in dark mode
+    assert await browser.evaluate(dark) == "false"
+    await browser.navigate(f"{origins[0]}/basic.html", device="dark")
+    assert await browser.evaluate(dark) == "true"
+    await browser.navigate(f"{origins[0]}/basic.html", device="light")
+    assert await browser.evaluate(dark) == "false"
+    first = browser.S["page"]
+    await browser.evaluate("() => { open('/basic.html') }")
+    assert await _until(lambda: browser.S["page"] is not first), "the popup is the current page"
+    await asyncio.gather(*browser._tasks)
+    assert await browser.evaluate(dark) == "false"
+
+
 async def test_cdp_tabs_close_when_pointclick_exits_without_close(browser, origins, running):
     theirs = running.pages[0]
     await browser.navigate(f"{origins[0]}/basic.html")

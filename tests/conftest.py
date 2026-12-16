@@ -1,9 +1,13 @@
+import asyncio
 import functools
 import http.server
+import json
 import shutil
 import socket
+import subprocess
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -23,6 +27,19 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
             time.sleep(int(parse_qs(urlparse(self.path).query)["ms"][0]) / 1000)
             self.send_response(204)
             self.end_headers()
+            return
+        # /download/NAME?ms=N is an attachment whose second half comes after N ms.
+        if self.path.startswith("/download/"):
+            url = urlparse(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", f'attachment; filename="{Path(url.path).name}"')
+            self.send_header("Content-Length", "8")
+            self.end_headers()
+            self.wfile.write(b"%PDF")
+            self.wfile.flush()
+            time.sleep(int(parse_qs(url.query).get("ms", ["0"])[0]) / 1000)
+            self.wfile.write(b"-1.4")
             return
         super().do_GET()
 
@@ -58,12 +75,16 @@ async def browser():
     await server.close()
 
 
+def _free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 @pytest.fixture
 async def running(tmp_path, monkeypatch):
     # A browser someone else started, with its own profile and a tab of its own; pointclick attaches over CDP.
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    port = _free_port()
     async with async_playwright() as pw:
         args = [f"--remote-debugging-port={port}"]
         try:
@@ -90,3 +111,49 @@ async def chromium_build():
         if path and Path(path).exists():
             return path
     pytest.skip("no Chromium build on disk")
+
+
+class Untouched:
+    """A Chrome no Playwright started: ``running`` is launched by one, which moves the downloads itself."""
+
+    def __init__(self, port, downloads):
+        self.address, self.downloads = f"http://127.0.0.1:{port}", downloads
+
+    def up(self):
+        try:
+            with urllib.request.urlopen(f"{self.address}/json/version", timeout=0.5):
+                return True
+        except OSError:
+            return False
+
+    def open(self, url):
+        """What the person does: a tab of their own, opened by Chrome and not through pointclick."""
+        req = urllib.request.Request(f"{self.address}/json/new?{url}", method="PUT")
+        urllib.request.urlopen(req, timeout=5).close()
+
+
+@pytest.fixture
+async def untouched(tmp_path, monkeypatch, chromium_build):
+    downloads, profile, port = tmp_path / "Downloads", tmp_path / "profile", _free_port()
+    downloads.mkdir()
+    (profile / "Default").mkdir(parents=True)
+    prefs = {"download": {"default_directory": str(downloads), "prompt_for_download": False}}
+    (profile / "Default" / "Preferences").write_text(json.dumps(prefs))
+    args = ["--headless=new", "--no-sandbox", "--no-first-run", "--use-mock-keychain", "--password-store=basic"]
+    args += ["--force-dark-mode", f"--remote-debugging-port={port}", f"--user-data-dir={profile}"]
+    chrome = Untouched(port, downloads)
+    proc = subprocess.Popen([chromium_build, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(200):
+            if chrome.up():
+                break
+            await asyncio.sleep(0.1)
+        else:
+            pytest.fail("Chrome did not open its debugging port")
+        monkeypatch.setattr(server, "CDP_URL", chrome.address)
+        monkeypatch.setattr(server, "TABS_DIR", tmp_path / "tabs")
+        yield chrome
+        await server.close()
+    finally:
+        proc.terminate()
+        proc.wait()
